@@ -290,6 +290,12 @@ class ResponsesRequest(OpenAIBaseModel):
     user: Optional[str] = None
 
     # --8<-- [start:responses-extra-params]
+    # Custom fields for job/function-call metadata
+    job_id: Optional[str] = None
+    last_func_call: Optional[str] = None
+    is_last_step: Optional[bool] = None
+    this_func_call: Optional[str] = None
+
     request_id: str = Field(
         default_factory=lambda: f"resp_{random_uuid()}",
         description=(
@@ -354,6 +360,17 @@ class ResponsesRequest(OpenAIBaseModel):
                 raise NotImplementedError("json_object is not supported")
 
         # TODO: add more parameters
+        # Aggregate extra args including custom routing metadata
+        extra_args: dict[str, Any] = {}
+        if self.job_id is not None:
+            extra_args["job_id"] = self.job_id
+        if self.last_func_call is not None:
+            extra_args["last_func_call"] = self.last_func_call
+        if self.is_last_step is not None:
+            extra_args["is_last_step"] = self.is_last_step
+        if self.this_func_call is not None:
+            extra_args["this_func_call"] = self.this_func_call
+        
         return SamplingParams.from_optional(
             temperature=temperature,
             top_p=top_p,
@@ -364,6 +381,7 @@ class ResponsesRequest(OpenAIBaseModel):
             output_kind=(RequestOutputKind.DELTA
                          if self.stream else RequestOutputKind.FINAL_ONLY),
             guided_decoding=guided_decoding,
+            extra_args=extra_args or None,
         )
 
     def is_include_output_logprobs(self) -> bool:
@@ -613,6 +631,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
                      "numeric values, used by custom extensions."),
     )
 
+    # Custom fields for job/function-call metadata
+    job_id: Optional[str] = None
+    last_func_call: Optional[str] = None
+    is_last_step: Optional[bool] = None
+    this_func_call: Optional[str] = None
+
     # --8<-- [end:chat-completion-extra-params]
 
     # Default sampling parameters for chat completion requests
@@ -648,7 +672,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         logits_processor_pattern: Optional[str],
         default_sampling_params: dict,
     ) -> SamplingParams:
-
+        print(f"DEBUGGING eos: {self.ignore_eos}")
         # Default parameters
         if (repetition_penalty := self.repetition_penalty) is None:
             repetition_penalty = default_sampling_params.get(
@@ -702,6 +726,17 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params
+        # Include custom routing metadata if provided
+        if self.job_id is not None:
+            extra_args["job_id"] = self.job_id
+        if self.last_func_call is not None:
+            extra_args["last_func_call"] = self.last_func_call
+        if self.is_last_step is not None:
+            extra_args["is_last_step"] = self.is_last_step
+        if self.this_func_call is not None:
+            extra_args["this_func_call"] = self.this_func_call
+        
+        print(f"extra_args: {extra_args}")
         return SamplingParams.from_optional(
             n=self.n,
             best_of=self.best_of,
@@ -1109,6 +1144,12 @@ class CompletionRequest(OpenAIBaseModel):
                      "numeric values, used by custom extensions."),
     )
 
+    # Custom fields for job/function-call metadata
+    job_id: Optional[str] = None
+    last_func_call: Optional[str] = None
+    is_last_step: Optional[bool] = None
+    this_func_call: Optional[str] = None
+
     # --8<-- [end:completion-extra-params]
 
     # Default sampling parameters for completion requests
@@ -1196,6 +1237,15 @@ class CompletionRequest(OpenAIBaseModel):
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params
+        # Include custom routing metadata if provided
+        if self.job_id is not None:
+            extra_args["job_id"] = self.job_id
+        if self.last_func_call is not None:
+            extra_args["last_func_call"] = self.last_func_call
+        if self.is_last_step is not None:
+            extra_args["is_last_step"] = self.is_last_step
+        if self.this_func_call is not None:
+            extra_args["this_func_call"] = self.this_func_call
         return SamplingParams.from_optional(
             n=self.n,
             best_of=self.best_of,

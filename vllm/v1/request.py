@@ -24,11 +24,12 @@ class Request:
 
     def __init__(
         self,
-        request_id: str,
-        prompt_token_ids: list[int],
-        sampling_params: Optional[SamplingParams],
-        pooling_params: Optional[PoolingParams],
-        eos_token_id: Optional[int],
+        job_id: Optional[str] = None,
+        request_id: str = "",
+        prompt_token_ids: list[int] = [],
+        sampling_params: Optional[SamplingParams] = None,
+        pooling_params: Optional[PoolingParams] = None,
+        eos_token_id: Optional[int] = None,
         client_index: int = 0,
         arrival_time: Optional[float] = None,
         mm_features: Optional[list[MultiModalFeatureSpec]] = None,
@@ -39,8 +40,20 @@ class Request:
         trace_headers: Optional[Mapping[str, str]] = None,
         block_hasher: Optional[Callable[["Request"],
                                         list["BlockHash"]]] = None,
+        last_func_call: Optional[str] = None,
+        is_last_step: Optional[bool] = None,
+        this_func_call: Optional[str] = None,
     ) -> None:
-        self.request_id = request_id
+    # TODO (Hanchen) need to input job_id, last_func_call, is_last_step, this_func_call from the API request
+        self.job_id = job_id
+        # NOTE (Hanchen) this i s used for emulation, we have other ways to get this information in real experiment
+
+        self.last_func_call = last_func_call
+        self.is_last_step = is_last_step
+        self.this_func_call = this_func_call
+        
+        
+        self.request_id = request_id  
         self.client_index = client_index
         self.priority = priority
         self.sampling_params = sampling_params
@@ -124,7 +137,21 @@ class Request:
         cls, request: EngineCoreRequest,
         block_hasher: Optional[Callable[["Request"], list["BlockHash"]]]
     ) -> "Request":
+        # Extract optional job/function-call metadata from sampling_params.extra_args
+        job_id = None
+        last_func_call = None
+        is_last_step = None
+        this_func_call = None
+        if request.sampling_params is not None and \
+                request.sampling_params.extra_args is not None:
+            extra_args = request.sampling_params.extra_args
+            job_id = extra_args.get("job_id")
+            last_func_call = extra_args.get("last_func_call")
+            is_last_step = extra_args.get("is_last_step")
+            this_func_call = extra_args.get("this_func_call")
+
         return cls(
+            job_id=job_id,
             request_id=request.request_id,
             client_index=request.client_index,
             prompt_token_ids=request.prompt_token_ids,
@@ -141,6 +168,9 @@ class Request:
             priority=request.priority,
             trace_headers=request.trace_headers,
             block_hasher=block_hasher,
+            last_func_call=last_func_call,
+            is_last_step=is_last_step,
+            this_func_call=this_func_call,
         )
 
     def append_output_token_ids(

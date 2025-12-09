@@ -7,7 +7,7 @@ import itertools
 import time
 from collections import defaultdict
 from collections.abc import Iterable
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, Tuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
@@ -34,6 +34,7 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.core.estimate_with_func import ToolCallEstimator, Continuum_Recorder
 
 logger = init_logger(__name__)
 
@@ -49,6 +50,7 @@ class Scheduler(SchedulerInterface):
         include_finished_set: bool = False,
         log_stats: bool = False,
     ) -> None:
+        self.continuum_recorder = Continuum_Recorder()
         self.vllm_config = vllm_config
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
@@ -116,6 +118,8 @@ class Scheduler(SchedulerInterface):
             self.policy = SchedulingPolicy.PRIORITY
         elif self.scheduler_config.policy == "fcfs":
             self.policy = SchedulingPolicy.FCFS
+        elif self.scheduler_config.policy == "continuum":
+            self.policy = SchedulingPolicy.CONTINUUM
         else:
             raise ValueError(
                 f"Unknown scheduling policy: {self.scheduler_config.policy}")
@@ -123,6 +127,20 @@ class Scheduler(SchedulerInterface):
         self.waiting = create_request_queue(self.policy)
         self.running: list[Request] = []
 
+        # Initialize ToolCallEstimator with tokenizer config
+        self.tool_call_estimator = ToolCallEstimator(
+            model_name=vllm_config.model_config.tokenizer,
+            tokenizer_mode=vllm_config.model_config.tokenizer_mode,
+            trust_remote_code=vllm_config.model_config.trust_remote_code,
+            tokenizer_revision=vllm_config.model_config.tokenizer_revision,
+        )
+
+        # TODO(Hanchen) This stored the list of pineed requests and the time they need to be removed
+        self.pinned_requests: list[Tuple[Request, float]] = []
+        # Track the first entry time for each job_id in running queue (for job_id level FCFS)
+        self.running_job_id_first_entry_time: dict[str] = {}
+        # Track prefill start time for throughput measurement
+        self.request_prefill_start_time: dict[str, float] = {}
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
         # requests so that they can free the cached states for those requests.
@@ -174,6 +192,75 @@ class Scheduler(SchedulerInterface):
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
 
+    def pop_running_request_based_on_last_step(self, request: Request) -> tuple[Request, bool]:
+        """Pop a request from running queue based on job_id level FCFS and last step."""
+        if len(self.running) <= 1:
+            #wpop from pinned requests from smallest end_time
+            latest_pin_end_request = None
+            latest_pin_end_time = -float('inf')
+            for req, end_time in self.pinned_requests:
+                if end_time > latest_pin_end_time:
+                    latest_pin_end_time = end_time
+                    latest_pin_end_request = req
+            if latest_pin_end_request is not None:
+                self.pinned_requests.remove((latest_pin_end_request, latest_pin_end_time))
+                return latest_pin_end_request, True
+
+            raise IndexError("pop from empty running queue")
+                
+        # First, find the request that is not last step
+        latest_request = None
+        latest_entry_time = -float('inf')
+        
+        for req in self.running:
+            job_entry_time = self.running_job_id_first_entry_time.get(req.job_id)
+            if job_entry_time > latest_entry_time and not req.is_last_step:
+                latest_entry_time = job_entry_time
+                latest_request = req
+        
+        if latest_request is not None:
+            self.running.remove(latest_request)
+            return latest_request, False
+
+        # Second, check the other requests
+        for req in self.running:
+            job_entry_time = self.running_job_id_first_entry_time.get(req.job_id)
+            if job_entry_time > latest_entry_time:
+                latest_entry_time = job_entry_time
+                latest_request = req
+        
+        if latest_request is not None:
+            self.running.remove(latest_request)
+            return latest_request, False
+    
+    # TODO (Hanchen) needs to get current time, add with length of pin to put end time of pin
+    def pin_request(self, request: Request, length_of_pin: float) -> None:
+        self.continuum_recorder.request_pinned(request)
+        self.pinned_requests.append((request, time.time() + length_of_pin))
+
+    def unpin_request(self, request: Request, end_time: float) -> None:
+        self.pinned_requests.remove((request, end_time))
+        self.continuum_recorder.request_unpinned(request)
+        self.kv_cache_manager.free(request)
+
+    # TODO (Hanchen) this needs to be called at the beginning of each step to clean up pinned request based on system time
+    # The LRU is handled by kv cache mangager through a reference counter
+    def unpin_requests_regular(self) -> None:
+        # Check if job id "1" is in waiting requests
+        waiting_job_ids = [req.job_id for req in self.waiting]
+
+        for request, end_time in self.pinned_requests:
+            #print("time.time() - end_time:", time.time() - end_time)
+            if request.job_id not in waiting_job_ids and time.time() >= end_time:
+                #print(f"Unpinning request {request.request_id} with job id {request.job_id}")
+                self.unpin_request(request, end_time)
+
+    def is_pinned(self, request: Request) -> bool:
+        for req, _ in self.pinned_requests:
+            if req.job_id == request.job_id:
+                return True
+        return False
+    
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -185,6 +272,13 @@ class Scheduler(SchedulerInterface):
         # num_tokens_with_spec. This is general enough to cover
         # chunked prefills, prefix caching, speculative decoding,
         # and the "jump decoding" optimization in the future.
+        
+        self.unpin_requests_regular()
+        
+        #Qiuyang (DEBUG) logging all running queue jobs and waiting queue jobs
+        logger.debug(f"Running queue jobs: {[req.request_id for req in self.running]}")
+        logger.debug(f"Waiting queue jobs: {[req.request_id for req in self.waiting]}")
+
 
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
@@ -211,6 +305,8 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = (request.num_tokens_with_spec +
                               request.num_output_placeholders -
                               request.num_computed_tokens)
+
+
             if (0 < self.scheduler_config.long_prefill_token_threshold <
                     num_new_tokens):
                 num_new_tokens = (
@@ -248,40 +344,63 @@ class Scheduler(SchedulerInterface):
                 # allow the lower-priority requests to be scheduled.
                 req_index += 1
                 continue
-
+            
+            logger.debug(f"Trying to schedule request {request.request_id} for {num_new_tokens} tokens")
             while True:
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens,
                     num_lookahead_tokens=self.num_lookahead_tokens)
+                if new_blocks is not None:
+                    logger.debug(f"New blocks: {new_blocks}")
+                else:
+                    logger.debug(f"New blocks is None")
+                
                 if new_blocks is None:
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
+                    is_unpin = False
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
                             self.running,
                             key=lambda r: (r.priority, r.arrival_time),
                         )
                         self.running.remove(preempted_req)
+                        self.continuum_recorder.request_evicted_from_running_queue(preempted_req)
                         if preempted_req in scheduled_running_reqs:
                             scheduled_running_reqs.remove(preempted_req)
+
+                    # TODO (Hanchen) need to implement CONTINUUM preemption, find the request that is not pinned something is pinned, do not preempt
+                    elif self.policy == SchedulingPolicy.CONTINUUM:
+                        #NOTE (Hanchen) we need to not evict last step requests
+                        preempted_req, is_unpin = self.pop_running_request_based_on_last_step(request)
+                        
+                        #TODO (Hanchen) we need to add a check unpin requests with the same job id.
+                        if preempted_req in scheduled_running_reqs:
+                            scheduled_running_reqs.remove(preempted_req)
+                        
+                        self.continuum_recorder.request_evicted_from_running_queue(preempted_req)
                     else:
                         preempted_req = self.running.pop()
+                        self.continuum_recorder.request_evicted_from_running_queue(preempted_req)
 
                     self.kv_cache_manager.free(preempted_req)
                     self.encoder_cache_manager.free(preempted_req)
-                    preempted_req.status = RequestStatus.PREEMPTED
-                    preempted_req.num_computed_tokens = 0
-                    if self.log_stats:
-                        preempted_req.record_event(
-                            EngineCoreEventType.PREEMPTED, scheduled_timestamp)
+                    if is_unpin:
+                        pass
+                    else:
+                        preempted_req.status = RequestStatus.PREEMPTED
+                        preempted_req.num_computed_tokens = 0
+                        if self.log_stats:
+                            preempted_req.record_event(
+                                EngineCoreEventType.PREEMPTED, scheduled_timestamp)
 
-                    self.waiting.prepend_request(preempted_req)
-                    preempted_reqs.append(preempted_req)
-                    if preempted_req == request:
-                        # No more request to preempt.
-                        can_schedule = False
-                        break
+                        self.waiting.prepend_request(preempted_req)
+                        preempted_reqs.append(preempted_req)
+                        if preempted_req == request:
+                            # No more request to preempt.
+                            can_schedule = False
+                            break
                 else:
                     # The request can be scheduled.
                     can_schedule = True
@@ -292,6 +411,7 @@ class Scheduler(SchedulerInterface):
 
             # Schedule the request.
             scheduled_running_reqs.append(request)
+            
             req_to_new_blocks[request.request_id] = new_blocks
             num_scheduled_tokens[request.request_id] = num_new_tokens
             token_budget -= num_new_tokens
@@ -330,12 +450,22 @@ class Scheduler(SchedulerInterface):
         skipped_waiting_requests = create_request_queue(self.policy)
 
         # Next, schedule the WAITING requests.
+        # TODO (Hanchen) need to add scheduling logic for returns from functions. It should not be FCFS
         if not preempted_reqs:
             while self.waiting and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
                     break
-
-                request = self.waiting.peek_request()
+                
+                # TODO (Hanchen) this is currently peeking FCFS or priority, we can change this to something else.
+                if self.policy == SchedulingPolicy.FCFS:
+                    request = self.waiting.peek_request()
+                elif self.policy == SchedulingPolicy.PRIORITY:
+                    request = self.waiting.peek_request()
+                elif self.policy == SchedulingPolicy.CONTINUUM:
+                    #The current implementation is basically giving priority to jobs with less prefill tokens.
+                    request = self.waiting.peek_request(self.pinned_requests, self.kv_cache_manager, self.connector)
+                else:
+                    raise ValueError(f"Invalid policy: {self.policy}")
 
                 # KVTransfer: skip request if still waiting for remote kvs.
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
@@ -346,7 +476,10 @@ class Scheduler(SchedulerInterface):
                         logger.debug(
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
                             request.request_id)
-                        self.waiting.pop_request()
+                        if self.policy == SchedulingPolicy.CONTINUUM: 
+                            self.waiting.pop_request(self.pinned_requests, self.kv_cache_manager, self.connector)
+                        else:
+                            self.waiting.pop_request()
                         skipped_waiting_requests.prepend_request(request)
                         continue
 
@@ -357,7 +490,10 @@ class Scheduler(SchedulerInterface):
                     if structured_output_req and structured_output_req.grammar:
                         request.status = RequestStatus.WAITING
                     else:
-                        self.waiting.pop_request()
+                        if self.policy == SchedulingPolicy.CONTINUUM: 
+                            self.waiting.pop_request(self.pinned_requests, self.kv_cache_manager, self.connector)
+                        else:
+                            self.waiting.pop_request()
                         skipped_waiting_requests.prepend_request(request)
                         continue
 
@@ -381,12 +517,16 @@ class Scheduler(SchedulerInterface):
                         self.kv_cache_manager.get_computed_blocks(
                             request)
 
+                    # NOTE (Hanchen) The logic here is that we will see if the connector can get the tokens. 
+                    # If it can, we will use them.
+
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
                         num_external_computed_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, num_new_local_computed_tokens))
 
+                        # NOTE (Hanchen) this will not be called in cpu offloading.
                         if num_external_computed_tokens is None:
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
@@ -471,6 +611,7 @@ class Scheduler(SchedulerInterface):
                 else:
                     num_encoder_tokens = 0
 
+                # NOTE (Hanchen) This is allocating new slots. We have already decided to schedule this request
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens + num_external_computed_tokens,
@@ -482,7 +623,16 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
+                    #print(f"Request {request.request_id} cannot be scheduled due to no slots")
                     # The request cannot be scheduled.
+                    # TODO (Hanchen) need to add preemption logic here for CONTINUUM
+                    if len(self.running) == 0 and self.pinned_requests:
+                        if self.policy == SchedulingPolicy.CONTINUUM:
+                            preempted_req, _ = self.pop_running_request_based_on_last_step(request)
+                            if preempted_req in scheduled_running_reqs:
+                                scheduled_running_reqs.remove(preempted_req)
+                            self.kv_cache_manager.free(preempted_req)
+                            self.encoder_cache_manager.free(preempted_req)
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -498,7 +648,9 @@ class Scheduler(SchedulerInterface):
 
                 # Request was already popped from self.waiting
                 # unless it was re-added above due to new_blocks being None.
-                request = self.waiting.pop_request()
+
+                self.waiting.remove_request(request)
+
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
@@ -512,13 +664,24 @@ class Scheduler(SchedulerInterface):
                     request.record_event(EngineCoreEventType.SCHEDULED,
                                          scheduled_timestamp)
                 if request.status == RequestStatus.WAITING:
+                    self.continuum_recorder.request_waiting_to_running(
+                        request, 
+                        prompt_length=request.num_prompt_tokens,
+                        hit_length=num_computed_tokens
+                    )
                     scheduled_new_reqs.append(request)
                 elif request.status == RequestStatus.PREEMPTED:
+                    self.continuum_recorder.request_evicted_to_running(
+                        request,
+                        prompt_length=request.num_prompt_tokens,
+                        hit_length=num_computed_tokens
+                    )
                     scheduled_resumed_reqs.append(request)
                 else:
                     raise RuntimeError(
                         f"Invalid request status: {request.status}")
 
+                #NOTE (Hanchen) we do not need to care about lora.
                 if self.lora_config and request.lora_request:
                     scheduled_loras.add(request.lora_request.lora_int_id)
                 req_to_new_blocks[request.request_id] = (
@@ -527,6 +690,7 @@ class Scheduler(SchedulerInterface):
                 token_budget -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                
                 # Count the number of prefix cached tokens.
                 if request.num_cached_tokens < 0:
                     request.num_cached_tokens = num_computed_tokens
@@ -580,6 +744,7 @@ class Scheduler(SchedulerInterface):
         structured_output_request_ids, grammar_bitmask = (
             self.get_grammar_bitmask(self.running,
                                      scheduled_spec_decode_tokens))
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -598,7 +763,10 @@ class Scheduler(SchedulerInterface):
             structured_output_request_ids=structured_output_request_ids,
             grammar_bitmask=grammar_bitmask,
         )
+        #print(f"scheduler_output: {scheduler_output}")
+        
 
+        # NOTE (Hanchen) this will handle the KVConnector
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
@@ -625,6 +793,7 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.publish(batch)
 
         self._update_after_schedule(scheduler_output)
+        
         return scheduler_output
 
     def _update_after_schedule(
@@ -920,7 +1089,8 @@ class Scheduler(SchedulerInterface):
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids)
 
-            # Stop checking for pooler models.
+            # Stop checking for pooler models. 
+            # NOTE (Hanchen) this should never be called in our case
             pooler_output = None
             if pooler_outputs:
                 pooler_output = pooler_outputs[req_index]
@@ -953,6 +1123,7 @@ class Scheduler(SchedulerInterface):
                 request.num_nans_in_logits = num_nans_in_logits[req_id]
 
             # Get prompt logprobs for this request.
+            #NOTE (Hanchen) do we need to care?
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             if new_token_ids or pooler_output is not None \
                 or kv_transfer_params:
@@ -1092,6 +1263,16 @@ class Scheduler(SchedulerInterface):
         return len(self.running), len(self.waiting)
 
     def add_request(self, request: Request) -> None:
+        self.tool_call_estimator.request_arrives(request)
+        self.continuum_recorder.request_arrives(request)
+
+        #print(f"Adding request {request.job_id} to waiting queue")
+        #print(f"Request last_func_call: {request.last_func_call}")
+        #print(f"Request is_last_step: {request.is_last_step}")
+        #print(f"Request this_func_call: {request.this_func_call}")
+        # Track the first entry time for this job_id if not already recorded
+        if request.job_id not in self.running_job_id_first_entry_time:
+            self.running_job_id_first_entry_time[request.job_id] = request.arrival_time
         self.waiting.add_request(request)
         self.requests[request.request_id] = request
         if self.log_stats:
@@ -1143,8 +1324,13 @@ class Scheduler(SchedulerInterface):
 
     def _free_request(self, request: Request) -> Optional[dict[str, Any]]:
         assert request.is_finished()
+        self.tool_call_estimator.request_finished(request)
+        self.continuum_recorder.request_finished(request)
+
+        # NOTE (Hanchen) in unpin, we need to make sure it is not delay free blocks because it could be still waiting for transfer, need to copy something similar to the kv_xfer_params
 
         delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+        # NOTE (Hanchen) we do not care about encoder here, ignore
         self.encoder_cache_manager.free(request)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
@@ -1158,6 +1344,24 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        #NOTE (Hanchen) this is called when the request is finished
+        for req, end_time in self.pinned_requests:
+            if req.job_id == request.job_id:
+                self.unpin_request(req, end_time)
+        
+        # TODO (Hanchen) check if we want to pin this memory here for how long, pin them on scheduler level.
+        #############
+        if self.policy == SchedulingPolicy.CONTINUUM and not request.is_last_step:
+            length_of_pin = self.tool_call_estimator.set_up_pin(request)
+
+            #print(f"Setting up pin for request {request.request_id} with length {length_of_pin}")
+            #Floating point error
+            if length_of_pin > 0.01:
+                self.pin_request(request, length_of_pin)
+                del self.requests[request.request_id]
+                return
+        #############
+
         self.kv_cache_manager.free(request)
         del self.requests[request.request_id]
 
@@ -1204,6 +1408,7 @@ class Scheduler(SchedulerInterface):
         return spec_decoding_stats
 
     def shutdown(self) -> None:
+        self.continuum_recorder.print_history()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
